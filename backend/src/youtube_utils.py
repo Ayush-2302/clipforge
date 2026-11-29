@@ -72,6 +72,7 @@ def _is_youtube_bot_check_error(exc: Exception) -> bool:
         "sign in to confirm" in message
         or "not a bot" in message
         or "login required" in message
+        or "playback on other websites has been disabled" in message
     )
 
 

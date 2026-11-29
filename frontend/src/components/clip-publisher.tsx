@@ -77,6 +77,24 @@ interface ClipPublishButtonProps {
   connections: SocialConnection[];
   providers: SocialProviderStatus[];
   onChanged: () => void | Promise<void>;
+  onBrandChange?: (brand: string | null) => void;
+}
+
+export function channelBrandName(connection: Pick<SocialConnection, "display_name" | "username"> | undefined): string | null {
+  if (!connection) return null;
+  const display = (connection.display_name || "").trim();
+  if (display) {
+    const cleaned = display.replace(/\s*\([^)]*\)\s*$/, "").trim();
+    if (cleaned) return cleaned;
+  }
+  const username = (connection.username || "").trim().replace(/^@/, "");
+  return username || null;
+}
+
+export function defaultChannelBrandName(connections: SocialConnection[]): string | null {
+  const available = connections.filter((c) => c.status !== "revoked" && c.status !== "reauth_required");
+  const preferred = available.find((c) => /broken\s*wings/i.test(`${c.display_name || ""} ${c.username || ""}`));
+  return channelBrandName(preferred ?? available[0]);
 }
 
 interface ClipPostListProps {
@@ -179,13 +197,16 @@ export function useSocialPostToasts(posts: SocialPost[]) {
       if (post.status === "published") {
         toast.success(t("toasts.published", { platform }), {
           id,
+          duration: 5000,
           description: post.privacy_level === "public" ? undefined : t("toasts.visibility", { privacy: t(`privacy.${post.privacy_level}`) }),
           action: post.external_url
             ? { label: t("toasts.open"), onClick: () => window.open(post.external_url!, "_blank", "noopener") }
             : undefined,
         });
       } else if (post.status === "failed") {
-        toast.error(t("toasts.failed", { platform }), { id, description: post.error_message ?? undefined });
+        toast.error(t("toasts.failed", { platform }), { id, duration: 6000, description: post.error_message ?? undefined });
+      } else if (post.status === "cancelled") {
+        toast.dismiss(id);
       } else if (ACTIVE_POST_STATUSES.includes(post.status)) {
         toast.loading(t("toasts.publishing", { platform }), { id });
       }
@@ -215,7 +236,7 @@ export function ClipPostList({ posts, onChanged }: ClipPostListProps) {
       } else if (action === "retry") {
         toast.loading(t("toasts.publishing", { platform: PROVIDER_LABELS[post.provider] }), { id: postToastId(post.id) });
       } else if (action === "cancel") {
-        toast.success(t("toasts.cancelled"));
+        toast.success(t("toasts.cancelled"), { id: postToastId(post.id), duration: 4000 });
       } else if (action === "refresh-metrics") {
         toast.success(t("toasts.metrics"));
       }
@@ -254,6 +275,19 @@ export function ClipPostList({ posts, onChanged }: ClipPostListProps) {
                 <p className="mt-0.5 text-xs text-muted-foreground">{metrics}</p>
               ) : null}
             </div>
+            {canCancel && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-destructive"
+                disabled={busy}
+                onClick={() => runPostAction(post, "cancel")}
+              >
+                <XCircle className="size-3.5" />
+                {t("cancelPost")}
+              </Button>
+            )}
             {post.status === "published" && post.external_url && (
               <Button asChild size="icon" variant="ghost" className="size-8 text-muted-foreground">
                 <a href={post.external_url} target="_blank" rel="noreferrer" aria-label={t("openPost")}>
@@ -306,6 +340,7 @@ export function ClipPublishButton({
   connections,
   providers,
   onChanged,
+  onBrandChange,
 }: ClipPublishButtonProps) {
   const t = useTranslations("social");
   const tTask = useTranslations("task");
@@ -326,6 +361,7 @@ export function ClipPublishButton({
   const [isGeneratingCaption, setIsGeneratingCaption] = useState(false);
   const captionRevision = useRef(0);
   const captionRequest = useRef(0);
+  const savedDrafts = useRef<Record<string, { caption: string; hashtags: string }>>({});
   const [error, setError] = useState<string | null>(null);
 
   const activeConnections = useMemo(
@@ -407,15 +443,16 @@ export function ClipPublishButton({
       // A late response must never replace edits or a newer form's draft.
       if (request === captionRequest.current && revision === captionRevision.current) {
         setCaption(data.caption);
-        if (Array.isArray(data.hashtags) && data.hashtags.length > 0) {
-          const formatted = data.hashtags
-            .filter((tag: unknown): tag is string => typeof tag === "string" && tag.trim().length > 0)
-            .map((tag: string) => `#${tag.trim().replace(/^#+/, "")}`)
-            .join(" ");
-          if (formatted) {
-            setHashtags((current) => (current.trim() ? current : formatted));
-          }
+        const formatted = Array.isArray(data.hashtags) && data.hashtags.length > 0
+          ? data.hashtags
+              .filter((tag: unknown): tag is string => typeof tag === "string" && tag.trim().length > 0)
+              .map((tag: string) => `#${tag.trim().replace(/^#+/, "")}`)
+              .join(" ")
+          : "";
+        if (formatted) {
+          setHashtags((current) => (current.trim() ? current : formatted));
         }
+        savedDrafts.current[clip.id] = { caption: data.caption, hashtags: formatted };
       }
     } catch (err) {
       if (request === captionRequest.current) {
@@ -441,14 +478,28 @@ export function ClipPublishButton({
   const openSheet = () => {
     const available = activeConnections.filter((connection) => connection.status !== "reauth_required");
     const retained = accountIds.filter((id) => available.some((connection) => connection.id === id));
-    const nextIds = retained.length ? retained : available.slice(0, 1).map((connection) => connection.id);
+    const preferredDefault = available.find((connection) =>
+      /broken\s*wings/i.test(`${connection.display_name || ""} ${connection.username || ""}`),
+    );
+    const nextIds = preferredDefault
+      ? [preferredDefault.id]
+      : retained.length
+        ? retained
+        : available.slice(0, 1).map((connection) => connection.id);
     setError(null);
     setSubmissions({});
-    const plannedCaption = clip.workflow_meta?.post_caption?.trim();
+    const localDraft = savedDrafts.current[clip.id];
+    const plannedCaption = clip.workflow_meta?.post_caption?.trim() || localDraft?.caption;
+    const plannedHashtags = Array.isArray(clip.workflow_meta?.post_hashtags)
+      ? clip.workflow_meta.post_hashtags
+          .filter((tag): tag is string => typeof tag === "string" && tag.trim().length > 0)
+          .map((tag) => `#${tag.trim().replace(/^#+/, "")}`)
+          .join(" ")
+      : (localDraft?.hashtags ?? "");
     setTitle(clip.hook_title
       || (clip.workflow_role === "part" && clip.part_number ? tTask("partLabel", { n: clip.part_number }) : t("clipFallback", { order: clip.clip_order })));
     setCaption(plannedCaption || clip.text || "");
-    setHashtags("");
+    setHashtags(plannedHashtags);
     setSchedule(false);
     setScheduledFor(toLocalDateTimeInput(new Date(Date.now() + 60 * 60 * 1000)));
     setAccountIds(nextIds);
@@ -461,6 +512,8 @@ export function ClipPublishButton({
       if (connection.provider === "tiktok") void loadPrivacyOptions(connection.id, epoch);
     }
     setOpen(true);
+    const chosen = available.find((connection) => nextIds.includes(connection.id));
+    onBrandChange?.(channelBrandName(chosen) ?? defaultChannelBrandName(available));
     // A series part arrives with a caption written for it (it teases the next part); keep it.
     if (nextIds[0] && !plannedCaption) void generateCaption(nextIds[0]);
   };
@@ -468,7 +521,10 @@ export function ClipPublishButton({
   const toggleAccount = (id: string) => {
     captionRequest.current++;
     setIsGeneratingCaption(false);
-    setAccountIds((ids) => ids.includes(id) ? ids.filter((value) => value !== id) : [...ids, id]);
+    const next = accountIds.includes(id) ? accountIds.filter((value) => value !== id) : [...accountIds, id];
+    const nextSelected = activeConnections.filter((c) => next.includes(c.id) && c.status !== "reauth_required");
+    setAccountIds(next);
+    onBrandChange?.(channelBrandName(nextSelected[0]) ?? defaultChannelBrandName(activeConnections));
   };
 
   // Without a configured platform there is nothing to publish to.

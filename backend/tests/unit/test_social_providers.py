@@ -531,6 +531,38 @@ def test_instagram_token_endpoint_failures_are_redacted():
     assert exc.value.__suppress_context__ is True
 
 
+def test_instagram_2207076_container_error_is_retryable():
+    from src.social.base import PublishRequest
+
+    session = FakeSession(
+        {
+            ("POST", "/me/media"): FakeResponse(200, {"id": "container-1"}),
+            ("GET", "/container-1"): FakeResponse(
+                200,
+                {
+                    "status_code": "ERROR",
+                    "status": "Error: Media upload has failed with error code 2207076",
+                },
+            ),
+        }
+    )
+    provider = InstagramProvider(_config(), session=session, sleep=lambda _: None)
+    with pytest.raises(SocialProviderError) as exc:
+        provider.publish(
+            "token",
+            PublishRequest(
+                file_path="/tmp/clip.mp4",
+                title="Test",
+                caption="Test",
+                hashtags=[],
+                privacy_level="public",
+                public_media_url="https://ik.imagekit.io/demo/clip.mp4",
+            ),
+        )
+    assert "2207076" in str(exc.value)
+    assert exc.value.retryable is True
+
+
 # ----------------------------------------------------------------------
 # Ambiguous network failures (the platform may already have the post)
 # ----------------------------------------------------------------------

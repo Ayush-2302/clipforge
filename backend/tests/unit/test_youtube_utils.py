@@ -750,3 +750,30 @@ def test_proxy_adoption_removes_owned_directory_and_keeps_sidecar(tmp_path, monk
         assert not stage.exists()
     finally:
         set_config_override(None)
+
+
+def test_fetch_video_info_with_ytdlp_retries_fallback_client_on_embed_disabled(monkeypatch):
+    from src.youtube_utils import _fetch_video_info_with_ytdlp
+
+    attempted_clients = []
+
+    def fake_extract(url, opts):
+        clients = ((opts.get("extractor_args") or {}).get("youtube") or {}).get("player_client")
+        attempted_clients.append(clients)
+        if clients is None:
+            raise RuntimeError(
+                "ERROR: [youtube] abcdefghijk: This video is not available. "
+                "Playback on other websites has been disabled by the video owner"
+            )
+        return {"id": "abcdefghijk", "title": "Recovered", "duration": 120}
+
+    monkeypatch.setattr("src.youtube_utils.proxy_configured", lambda: False)
+    monkeypatch.setattr("src.youtube_utils.extract_video_info", fake_extract)
+
+    info = _fetch_video_info_with_ytdlp(
+        "https://www.youtube.com/watch?v=abcdefghijk",
+        deadline=9999999999.0,
+    )
+    assert info["duration"] == 120
+    assert info["title"] == "Recovered"
+    assert attempted_clients == [None, ["android", "ios"]]

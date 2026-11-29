@@ -88,18 +88,24 @@ def _upload_to_imagekit(file_path: str, private_key: str) -> tuple[str, Optional
     import requests
 
     path = Path(file_path)
-    with path.open("rb") as handle:
-        response = requests.post(
-            "https://upload.imagekit.io/api/v1/files/upload",
-            auth=(private_key, ""),
-            files={"file": (path.name, handle, "video/mp4")},
-            data={
-                "fileName": path.name,
-                "folder": "/clipforge-reels",
-                "useUniqueFileName": "true",
-            },
-            timeout=120,
-        )
+    try:
+        with path.open("rb") as handle:
+            response = requests.post(
+                "https://upload.imagekit.io/api/v1/files/upload",
+                auth=(private_key, ""),
+                files={"file": (path.name, handle, "video/mp4")},
+                data={
+                    "fileName": path.name,
+                    "folder": "/clipforge-reels",
+                    "useUniqueFileName": "true",
+                },
+                timeout=300,
+            )
+    except requests.RequestException as exc:
+        raise SocialProviderError(
+            f"Public media upload to ImageKit timed out or failed ({type(exc).__name__}).",
+            retryable=True,
+        ) from exc
     if response.status_code >= 400:
         raise SocialProviderError(
             f"Public media upload to ImageKit failed ({response.status_code}).",
@@ -109,7 +115,21 @@ def _upload_to_imagekit(file_path: str, private_key: str) -> tuple[str, Optional
     url = payload.get("url")
     if not url:
         raise SocialProviderError("ImageKit upload did not return a public media URL.")
-    return url, payload.get("fileId")
+    file_id = payload.get("fileId")
+    try:
+        probe = requests.head(url, timeout=10, allow_redirects=True)
+        if probe.status_code >= 400:
+            if file_id:
+                _delete_from_imagekit(file_id, private_key)
+            ik_error = probe.headers.get("ik-error") or f"HTTP {probe.status_code}"
+            raise SocialProviderError(
+                f"Public media URL on ImageKit is not reachable ({ik_error}). "
+                "Check your ImageKit quota or set SOCIAL_PUBLIC_MEDIA_BASE_URL.",
+                retryable=probe.status_code >= 500,
+            )
+    except requests.RequestException:
+        pass
+    return url, file_id
 
 
 def _delete_from_imagekit(file_id: str, private_key: str) -> None:
@@ -126,6 +146,82 @@ def _delete_from_imagekit(file_id: str, private_key: str) -> None:
             logger.warning("ImageKit cleanup returned %s for file %s", response.status_code, file_id)
     except Exception as exc:  # noqa: BLE001 - never fail a publish on best-effort cleanup
         logger.warning("ImageKit cleanup failed for file %s (%s)", file_id, type(exc).__name__)
+
+
+def channel_brand_name(account: Dict[str, Any]) -> str:
+    """Derive a clean channel watermark label from a connected social account."""
+    display_name = (account.get("display_name") or "").strip()
+    if display_name:
+        cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", display_name).strip()
+        if cleaned:
+            return cleaned[:60]
+    username = (account.get("username") or "").strip().lstrip("@")
+    return username[:60]
+
+
+def _render_branded_clip(
+    source_path: str,
+    post_id: str,
+    brand_name: str,
+    temp_dir: str,
+) -> Optional[str]:
+    """Burn the channel name into the top-right corner of a temporary video copy."""
+    import subprocess
+
+    source = Path(source_path)
+    if not brand_name or not source.is_file():
+        return None
+    out_dir = Path(temp_dir) / "social_branded"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output = out_dir / f"{post_id}.mp4"
+    escaped = (
+        brand_name.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+    )
+    font_path = Path("/app/fonts/Poppins-ExtraBold.ttf")
+    font_opt = f"fontfile={font_path}:" if font_path.is_file() else ""
+    vf = (
+        f"drawtext={font_opt}text='{escaped}':"
+        "x=w-tw-36:y=36:fontsize=32:fontcolor=white@0.92:"
+        "box=1:boxcolor=black@0.45:boxborderw=14"
+    )
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(source),
+                "-vf",
+                vf,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except Exception as exc:  # noqa: BLE001 - fall back to unbranded clip on any ffmpeg error
+        logger.warning("Channel branding failed for post %s (%s)", post_id, type(exc).__name__)
+        output.unlink(missing_ok=True)
+        return None
+    if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
+        logger.warning("Channel branding ffmpeg exited %s for post %s", result.returncode, post_id)
+        output.unlink(missing_ok=True)
+        return None
+    return str(output)
 
 
 class SocialError(Exception):
@@ -565,9 +661,15 @@ class SocialService:
             raise SocialProviderUnavailable(
                 "Couldn't generate a caption. Try again or write your own."
             ) from exc
-        if isinstance(generated, dict):
-            return generated
-        return {"caption": generated}
+        payload = generated if isinstance(generated, dict) else {"caption": generated}
+        if hasattr(self.clip_repo, "update_workflow_meta"):
+            meta = dict(clip.get("workflow_meta") or {})
+            if payload.get("caption"):
+                meta["post_caption"] = payload["caption"]
+            if isinstance(payload.get("hashtags"), list):
+                meta["post_hashtags"] = payload["hashtags"]
+            await self.clip_repo.update_workflow_meta(self.db, clip_id, meta)
+        return payload
 
     async def create_post(
         self,
@@ -828,6 +930,9 @@ class SocialService:
             return reference
         if not reference or not Path(reference).exists():
             return None
+        branded = Path(self.config.temp_dir) / "social_branded" / f"{post['id']}.mp4"
+        if branded.is_file():
+            return str(branded)
         return reference
 
     def public_media_redirect_url(self, reference: str) -> str:
@@ -883,7 +988,12 @@ class SocialService:
             )
         if not provider.needs_local_file and self.config.imagekit_private_key:
             base = (self.config.social_public_media_base_url or "").lower()
-            if not public_url or "localhost" in base or "127.0.0.1" in base:
+            if (
+                not public_url
+                or not base.startswith(("http://", "https://"))
+                or "localhost" in base
+                or "127.0.0.1" in base
+            ):
                 public_url, file_id = await run_in_thread(
                     _upload_to_imagekit, reference, self.config.imagekit_private_key
                 )
@@ -957,13 +1067,24 @@ class SocialService:
             return await self.repo.get_post(self.db, post_id) or post
 
         imagekit_file_ids: List[str] = []
+        branded_path: Optional[str] = None
         try:
             file_path, public_url = await self._resolve_publish_media(
                 post, provider, cleanup_imagekit_ids=imagekit_file_ids
             )
+            brand_name = channel_brand_name(account)
+            if brand_name and file_path and not is_s3(file_path) and Path(file_path).is_file():
+                branded_path = await run_in_thread(
+                    _render_branded_clip,
+                    file_path,
+                    post_id,
+                    brand_name,
+                    self.config.temp_dir,
+                )
+            publish_file = branded_path or file_path
             access_token = await self._get_valid_access_token(account)
             request = PublishRequest(
-                file_path=file_path,
+                file_path=publish_file,
                 title=post.get("title") or "",
                 caption=post.get("caption") or "",
                 hashtags=list(post.get("hashtags") or []),
@@ -973,6 +1094,9 @@ class SocialService:
             )
             result = await self._call_provider(provider.publish, access_token, request)
         except SocialProviderError as exc:
+            latest = await self.repo.get_post(self.db, post_id)
+            if latest and latest.get("status") == "cancelled":
+                return latest
             return await self._handle_publish_failure(post, account, attempts, exc)
         except Exception as exc:  # noqa: BLE001 - surface anything to the user
             # No traceback: provider exceptions can carry request URLs.
@@ -982,6 +1106,9 @@ class SocialService:
                 type(exc).__name__,
                 redact(exc),
             )
+            latest = await self.repo.get_post(self.db, post_id)
+            if latest and latest.get("status") == "cancelled":
+                return latest
             return await self._handle_publish_failure(
                 post,
                 account,
@@ -989,6 +1116,8 @@ class SocialService:
                 SocialProviderError(f"Unexpected error ({type(exc).__name__}): {exc}", retryable=True),
             )
         finally:
+            if branded_path:
+                Path(branded_path).unlink(missing_ok=True)
             if imagekit_file_ids and self.config.imagekit_private_key:
                 for file_id in imagekit_file_ids:
                     await run_in_thread(

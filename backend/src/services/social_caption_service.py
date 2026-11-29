@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic_ai import Agent
@@ -35,20 +36,34 @@ Return ONLY a valid JSON object in this exact format (no markdown fences):
 
 
 def _resolve_caption_model(api_key: Optional[str], config: Optional[Config]):
-    """Prefer the server's configured free/default LLM when available, keeping Anthropic fallback."""
+    """Respect explicit LLM selection, otherwise prioritize OpenRouter/Anthropic over Google Gemini."""
     if config is not None:
         llm_name = (config.llm or "").strip()
-        if config.google_api_key and (not llm_name or llm_name.startswith(("google", "gemini"))):
-            return ai._build_transcript_model(config, llm_name or "google-gla:gemini-2.5-flash")
-        if llm_name.startswith("ollama:") or (config.openrouter_api_key and llm_name.startswith("openrouter:")):
+        if llm_name.startswith("ollama:"):
             return ai._build_transcript_model(config, llm_name)
-        if config.google_api_key:
-            return ai._build_transcript_model(config, "google-gla:gemini-2.5-flash")
+        if config.openrouter_api_key and llm_name.startswith("openrouter:"):
+            return ai._build_transcript_model(config, llm_name)
+        if config.google_api_key and llm_name.startswith(("google", "gemini")):
+            return ai._build_transcript_model(config, llm_name)
+        if config.openrouter_api_key:
+            fallback = (getattr(config, "openrouter_fallback_model", "") or "").strip()
+            target = fallback if fallback.startswith("openrouter:") else (f"openrouter:{fallback}" if fallback else llm_name)
+            if target.startswith("openrouter:"):
+                return ai._build_transcript_model(config, target)
         if config.anthropic_api_key:
             return AnthropicModel(CAPTION_MODEL, provider=AnthropicProvider(api_key=config.anthropic_api_key))
-        if config.openrouter_api_key:
-            return ai._build_transcript_model(config, llm_name)
+        if config.google_api_key:
+            return ai._build_transcript_model(config, "google-gla:gemini-2.5-flash")
     return AnthropicModel(CAPTION_MODEL, provider=AnthropicProvider(api_key=api_key))
+
+
+def _sanitize_hashtag(raw: Any) -> str:
+    """Keep Unicode letters, combining marks, digits, and underscores so non-English tags survive."""
+    text = str(raw).lstrip("#").strip()
+    return "".join(
+        ch for ch in text
+        if unicodedata.category(ch)[0] in ("L", "M", "N") or ch == "_"
+    )
 
 
 async def generate_social_caption(
@@ -60,6 +75,7 @@ async def generate_social_caption(
     include_hashtags: bool = False,
 ) -> Union[str, Dict[str, Any]]:
     model = _resolve_caption_model(api_key, config)
+    request_timeout = 120 if (config and (config.llm or "").strip().startswith("ollama:")) else 40
     prompt = json.dumps({
         "platform": provider,
         "headline": (clip.get("hook_title") or "")[:255],
@@ -70,7 +86,7 @@ async def generate_social_caption(
             model, output_type=str, system_prompt=CAPTION_WITH_HASHTAGS_PROMPT,
             model_settings={"max_tokens": 2048}, retries=1,
         )
-        result = await asyncio.wait_for(agent.run(prompt), timeout=40)
+        result = await asyncio.wait_for(agent.run(prompt), timeout=request_timeout)
         raw_output = result.output.strip()
         if raw_output.startswith("```"):
             raw_output = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_output, flags=re.DOTALL).strip()
@@ -81,6 +97,8 @@ async def generate_social_caption(
                 caption = str(parsed.get("caption") or "").strip()
                 if isinstance(parsed.get("hashtags"), list):
                     raw_hashtags = parsed["hashtags"]
+                elif isinstance(parsed.get("hashtags"), str):
+                    raw_hashtags = re.split(r"[\s,]+", parsed["hashtags"])
             else:
                 caption = raw_output
         except ValueError:
@@ -90,7 +108,7 @@ async def generate_social_caption(
         clean_tags: List[str] = []
         seen = set()
         for raw in raw_hashtags:
-            tag = re.sub(r"[^0-9A-Za-z_]+", "", str(raw).lstrip("#").strip())
+            tag = _sanitize_hashtag(raw)
             if tag and tag.lower() not in seen:
                 seen.add(tag.lower())
                 clean_tags.append(tag)

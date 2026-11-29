@@ -80,7 +80,7 @@ import { timeAgoLabel } from "@/lib/generations";
 import { VIDEO_SOURCE_LABELS, VideoSourceIcon, videoSourceKind, type VideoSourceKind } from "@/components/video-source-icon";
 import { cn } from "@/lib/utils";
 import { FontSelectOption, type FontOption } from "@/components/font-select-option";
-import { ClipPostList, ClipPublishButton, useSocialPostToasts } from "@/components/clip-publisher";
+import { ClipPostList, ClipPublishButton, defaultChannelBrandName, useSocialPostToasts } from "@/components/clip-publisher";
 import {
   ACTIVE_POST_STATUSES,
   type SocialConnection,
@@ -275,6 +275,7 @@ export default function TaskPage() {
   const [socialConnections, setSocialConnections] = useState<SocialConnection[]>([]);
   const [socialProviders, setSocialProviders] = useState<SocialProviderStatus[]>([]);
   const [socialPosts, setSocialPosts] = useState<SocialPost[]>([]);
+  const [activeBrand, setActiveBrand] = useState<string | null>(null);
 
   // null means "use the caption template's own value" — mirrors the create form's contract.
   const [projectFontFamily, setProjectFontFamily] = useState<string | null>(null);
@@ -1016,6 +1017,7 @@ export default function TaskPage() {
       connections={socialConnections}
       providers={socialProviders}
       onChanged={loadSocialPosts}
+      onBrandChange={setActiveBrand}
     />
   ) : null;
 
@@ -1340,6 +1342,7 @@ export default function TaskPage() {
         editable={task?.status === "completed" && !readOnly && !focusedRendering}
         onNavigate={(delta) => setFocusIndex((i) => (i === null ? i : (i + delta + sortedClips.length) % sortedClips.length))}
         onClose={() => setFocusIndex(null)}
+        watermark={activeBrand ?? defaultChannelBrandName(socialConnections)}
         onDownload={() => focusedClip && handleDownloadClip(focusedClip)}
         onDelete={readOnly || focusedRendering ? undefined : () => { if (focusedClip) { setDeletingClipId(focusedClip.id); setFocusIndex(null); } }}
         hookTypeLabel={getHookTypeLabel}

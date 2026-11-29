@@ -284,8 +284,13 @@ class InstagramProvider(SocialProvider):
             if status_code == "FINISHED":
                 return
             if status_code in {"ERROR", "EXPIRED"}:
+                status_detail = str(payload.get("status") or status_code)
+                # 2207076 is Meta's transient media fetch/upload failure; expired
+                # containers can also succeed on a fresh container.
+                retryable = status_code == "EXPIRED" or "2207076" in status_detail
                 raise SocialProviderError(
-                    f"Instagram could not process the video: {payload.get('status') or status_code}"
+                    f"Instagram could not process the video: {status_detail}",
+                    retryable=retryable,
                 )
             if time.monotonic() > deadline:
                 raise SocialProviderError(

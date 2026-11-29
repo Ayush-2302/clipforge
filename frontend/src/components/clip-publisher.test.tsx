@@ -413,3 +413,59 @@ it("prefills a series part's planned caption instead of drafting one", async () 
   expect(screen.getByLabelText("Title")).toHaveValue("Part 2");
   expect(fetch).not.toHaveBeenCalledWith("/api/social/captions", expect.anything());
 });
+
+it("defaults to Broken wings when multiple accounts are connected", async () => {
+  render(
+    <ClipPublishButton
+      taskId="task-1"
+      clip={clip}
+      connections={[
+        connection({ id: "acc-1", provider: "instagram", display_name: "Other Account" }),
+        connection({ id: "acc-2", provider: "instagram", display_name: "Broken wings (Being)" }),
+      ]}
+      providers={[provider({ provider: "instagram", display_name: "Instagram Reels" })]}
+      onChanged={vi.fn()}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: /publish/i }));
+  const brokenWings = await screen.findByRole("checkbox", { name: /Broken wings/i });
+  const other = screen.getByRole("checkbox", { name: /Other Account/i });
+  expect(brokenWings).toBeChecked();
+  expect(other).not.toBeChecked();
+});
+
+it("allows cancelling a queued post directly from the post list", async () => {
+  const fetcher = vi.fn(async () => Response.json({ post: { id: "post-1", status: "cancelled" } }));
+  vi.stubGlobal("fetch", fetcher);
+  const onChanged = vi.fn();
+  const post: SocialPost = {
+    id: "post-1",
+    task_id: "task-1",
+    clip_id: "clip-1",
+    social_account_id: "acc-1",
+    provider: "instagram",
+    status: "queued",
+    title: "Title",
+    caption: "Caption",
+    hashtags: [],
+    privacy_level: "public",
+    scheduled_for: null,
+    published_at: null,
+    external_post_id: null,
+    external_url: null,
+    error_message: null,
+    metrics: null,
+    last_metrics_at: null,
+    attempts: 1,
+    created_at: null,
+    hook_type: null,
+    hook_title: null,
+    virality_score: null,
+    clip_duration: null,
+    account: { display_name: "Broken wings (Being)", username: "being", avatar_url: null, status: "active" },
+  };
+  render(<ClipPostList posts={[post]} onChanged={onChanged} />);
+  fireEvent.click(screen.getByRole("button", { name: /cancel post/i }));
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith("/api/social/posts/post-1/cancel", { method: "POST" }));
+  expect(onChanged).toHaveBeenCalled();
+});

@@ -10,6 +10,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
   return (
     <Sonner
       theme={(forcedTheme ?? theme ?? "light") as ToasterProps["theme"]}
+      closeButton
       className="toaster group"
       style={
         {

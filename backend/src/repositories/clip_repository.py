@@ -507,3 +507,18 @@ class ClipRepository:
             {"ids": clip_ids, "task_id": task_id},
         )
         await commit_unless_editing(db)
+
+    @staticmethod
+    async def update_workflow_meta(
+        db: AsyncSession,
+        clip_id: str,
+        workflow_meta: Dict[str, Any],
+    ) -> None:
+        """Persist updated workflow metadata (such as saved social captions/hashtags) on a clip."""
+        await db.execute(
+            sa_text(
+                "UPDATE generated_clips SET workflow_meta = CAST(:workflow_meta AS JSONB), updated_at = NOW() WHERE id = :clip_id"
+            ),
+            {"clip_id": clip_id, "workflow_meta": json.dumps(workflow_meta)},
+        )
+        await commit_unless_editing(db)

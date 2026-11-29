@@ -5,6 +5,7 @@
 .env.production
 .env.development
 !.env.example
+docker-compose.override.yml
 
 # Credentials, tokens, keys & certificates
 *.pem
