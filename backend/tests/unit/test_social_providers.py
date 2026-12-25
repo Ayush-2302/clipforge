@@ -476,6 +476,46 @@ def test_instagram_publish_polls_container_then_publishes(clip_file):
     assert create_call[2]["data"]["caption"] == "Caption\n\n#reels"
 
 
+def test_instagram_meta_graph_uses_resumable_upload_for_local_file(clip_file):
+    session = FakeSession(
+        {
+            ("POST", "/17841/media_publish"): FakeResponse(200, {"id": "media-10"}),
+            ("POST", "/17841/media"): FakeResponse(
+                200,
+                {"id": "container-2", "uri": "https://rupload.facebook.com/ig-api-upload/v21.0/container-2"},
+            ),
+            ("POST", "/ig-api-upload/v21.0/container-2"): FakeResponse(200, {"success": True}),
+            ("GET", "/container-2"): FakeResponse(200, {"status_code": "FINISHED"}),
+            ("GET", "/media-10"): FakeResponse(200, {"permalink": "https://instagram.com/reel/resumable"}),
+        }
+    )
+    provider = InstagramProvider(_config(), session=session, sleep=lambda _: None)
+    from src.social.base import PublishRequest
+
+    result = provider.publish(
+        "EAA_meta_token",
+        PublishRequest(
+            file_path=clip_file,
+            title="Title",
+            caption="Caption",
+            hashtags=[],
+            privacy_level="public",
+            account_metadata={"ig_user_id": "17841"},
+        ),
+    )
+    assert result.external_post_id == "media-10"
+    assert result.external_url == "https://instagram.com/reel/resumable"
+
+    create_call = next(call for call in session.calls if call[1].endswith("/17841/media"))
+    assert create_call[2]["data"]["upload_type"] == "resumable"
+    assert "video_url" not in create_call[2]["data"]
+
+    upload_call = next(call for call in session.calls if "rupload.facebook.com" in call[1])
+    assert upload_call[2]["headers"]["Authorization"] == "OAuth EAA_meta_token"
+    assert upload_call[2]["headers"]["offset"] == "0"
+    assert int(upload_call[2]["headers"]["file_size"]) > 0
+
+
 def test_instagram_metrics_fall_back_between_metric_sets():
     session = FakeSession(
         {

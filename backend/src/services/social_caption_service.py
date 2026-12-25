@@ -75,18 +75,44 @@ async def generate_social_caption(
     include_hashtags: bool = False,
 ) -> Union[str, Dict[str, Any]]:
     model = _resolve_caption_model(api_key, config)
-    request_timeout = 120 if (config and (config.llm or "").strip().startswith("ollama:")) else 40
+    candidates: List[Any] = [model]
+    if config is not None:
+        for name in ai.resolve_llm_candidates(config):
+            built = ai._build_transcript_model(config, name)
+            if built != model:
+                candidates.append((name, built))
+
     prompt = json.dumps({
         "platform": provider,
         "headline": (clip.get("hook_title") or "")[:255],
         "transcript": (clip.get("text") or "")[:16000],
     }, ensure_ascii=False)
-    if include_hashtags:
+    sys_prompt = CAPTION_WITH_HASHTAGS_PROMPT if include_hashtags else CAPTION_PROMPT
+    last_exc: Optional[Exception] = None
+    result = None
+    for entry in candidates:
+        if isinstance(entry, tuple):
+            cand_name, cand_model = entry
+        else:
+            cand_name, cand_model = (config.llm if config else ""), entry
+        req_timeout = 120 if str(cand_name).startswith("ollama:") else 40
         agent = Agent(
-            model, output_type=str, system_prompt=CAPTION_WITH_HASHTAGS_PROMPT,
+            cand_model, output_type=str, system_prompt=sys_prompt,
             model_settings={"max_tokens": 2048}, retries=1,
         )
-        result = await asyncio.wait_for(agent.run(prompt), timeout=request_timeout)
+        try:
+            result = await asyncio.wait_for(agent.run(prompt), timeout=req_timeout)
+            break
+        except ValueError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if result is None:
+        assert last_exc is not None
+        raise last_exc
+
+    if include_hashtags:
         raw_output = result.output.strip()
         if raw_output.startswith("```"):
             raw_output = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_output, flags=re.DOTALL).strip()
@@ -116,11 +142,6 @@ async def generate_social_caption(
                 break
         return {"caption": caption, "hashtags": clean_tags}
 
-    agent = Agent(
-        model, output_type=str, system_prompt=CAPTION_PROMPT,
-        model_settings={"max_tokens": 2048}, retries=1,
-    )
-    result = await asyncio.wait_for(agent.run(prompt), timeout=40)
     caption = result.output.strip()
     if not caption or len(caption) > 2200:
         raise ValueError("Invalid generated caption")

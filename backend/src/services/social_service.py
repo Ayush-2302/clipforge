@@ -177,7 +177,7 @@ def _render_branded_clip(
     escaped = (
         brand_name.replace("\\", "\\\\")
         .replace(":", "\\:")
-        .replace("'", "\\'")
+        .replace("'", "\u2019")
     )
     font_path = Path("/app/fonts/Poppins-ExtraBold.ttf")
     font_opt = f"fontfile={font_path}:" if font_path.is_file() else ""
@@ -204,7 +204,13 @@ def _render_branded_clip(
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
-                "copy",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
                 "-movflags",
                 "+faststart",
                 str(output),
@@ -981,24 +987,33 @@ class SocialService:
         if not Path(reference).exists():
             raise missing
         public_url = None
-        if post.get("media_token"):
-            public_url = (
-                f"{self.config.social_public_media_base_url}/api/social/media/"
-                f"{post['media_token']}"
-            )
+        base = (self.config.social_public_media_base_url or "").strip()
+        base_lower = base.lower()
+        has_public_tunnel = bool(
+            post.get("media_token")
+            and base_lower.startswith(("http://", "https://"))
+            and "localhost" not in base_lower
+            and "127.0.0.1" not in base_lower
+        )
+        if post.get("media_token") and base:
+            public_url = f"{base.rstrip('/')}/api/social/media/{post['media_token']}"
+
         if not provider.needs_local_file and self.config.imagekit_private_key:
-            base = (self.config.social_public_media_base_url or "").lower()
-            if (
-                not public_url
-                or not base.startswith(("http://", "https://"))
-                or "localhost" in base
-                or "127.0.0.1" in base
-            ):
-                public_url, file_id = await run_in_thread(
+            try:
+                ik_url, file_id = await run_in_thread(
                     _upload_to_imagekit, reference, self.config.imagekit_private_key
                 )
                 if file_id and cleanup_imagekit_ids is not None:
                     cleanup_imagekit_ids.append(file_id)
+                return reference, ik_url
+            except Exception as exc:
+                if not has_public_tunnel:
+                    raise
+                logger.warning(
+                    "ImageKit upload failed for post %s (%s); falling back to public media URL",
+                    post.get("id"),
+                    exc,
+                )
         return reference, public_url
 
     # ------------------------------------------------------------------

@@ -520,6 +520,48 @@ def _uses_native_output(model_name: str) -> bool:
     )
 
 
+def resolve_llm_candidates(runtime_config: Config) -> list[str]:
+    """Return configured LLM candidates in fallback order:
+    1. Ollama Cloud models
+    2. OpenRouter
+    3. Google Gemini
+    4. Anthropic / OpenAI (if configured)
+    5. Local downloaded Ollama models
+    """
+    candidates: list[str] = []
+    if runtime_config.resolve_ollama_base_url():
+        candidates.extend([
+            "ollama:glm-5.3-flash:cloud",
+            "ollama:deepseek-v4.1-flash:cloud",
+            "ollama:kimi-k3.1-pro:cloud",
+        ])
+    if runtime_config.openrouter_api_key:
+        candidates.append("openrouter:google/gemini-2.5-flash")
+        fb = (runtime_config.openrouter_fallback_model or "").strip()
+        if fb and "/" in fb:
+            candidates.append(fb if fb.startswith("openrouter:") else f"openrouter:{fb}")
+    if runtime_config.google_api_key:
+        candidates.append("google-gla:gemini-2.5-flash")
+    if runtime_config.anthropic_api_key:
+        candidates.append("anthropic:claude-sonnet-5-5")
+    if runtime_config.openai_api_key:
+        candidates.append("openai:gpt-4o-mini")
+    if runtime_config.resolve_ollama_base_url():
+        candidates.extend([
+            "ollama:qwen3.5:4b",
+            "ollama:llama3.1:latest",
+            "ollama:gemma4:e2b",
+            "ollama:deepseek-r1:7b",
+        ])
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in candidates:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
 def _build_transcript_model(
     runtime_config: Config, model_name: str | None = None
 ) -> Model | str:
@@ -1272,18 +1314,9 @@ async def _run_transcript_analysis(
                     return result
                 except Exception as error:
                     if not _is_transient_model_error(error):
-                        raise
+                        break
                     if attempt == TRANSCRIPT_ANALYSIS_MAX_ATTEMPTS:
-                        logger.error(
-                            "AI analysis unavailable after %s attempts (%s, HTTP status %s)",
-                            attempt,
-                            type(error).__name__,
-                            getattr(error, "status_code", None),
-                        )
-                        raise RuntimeError(
-                            "The AI analysis service is temporarily unavailable after "
-                            "several attempts. Please try again shortly."
-                        ) from None
+                        break
 
                     delay = 5 * 2 ** (attempt - 1) + random.uniform(0, 1)
                     # Do not log provider bodies: they may contain transcript data.
@@ -1297,6 +1330,34 @@ async def _run_transcript_analysis(
                         delay,
                     )
                     await asyncio.sleep(delay)
+
+            # Fallback across other configured providers if the primary agent failed.
+            if isinstance(agent, Agent):
+                cfg = get_config()
+                last_error: Optional[Exception] = None
+                for candidate in resolve_llm_candidates(cfg):
+                    try:
+                        logger.warning("Falling back AI analysis to %s", candidate)
+                        native = _uses_native_output(candidate)
+                        fallback_agent = Agent(
+                            model=_build_transcript_model(cfg, candidate),
+                            output_type=agent.output_type,
+                            system_prompt=getattr(agent, "_system_prompts", ()) or (),
+                            retries=getattr(agent, "_max_result_retries", 2),
+                            model_settings={"max_tokens": 32000, "timeout": timeout_seconds} if native else None,
+                        )
+                        result = await fallback_agent.run(prompt)
+                        if hasattr(result, "response"):
+                            logger.info("AI analysis fallback succeeded using model %s", result.response.model_name)
+                        return result
+                    except Exception as fb_err:
+                        last_error = fb_err
+                        logger.warning("AI analysis fallback %s failed (%s)", candidate, type(fb_err).__name__)
+                if last_error is not None:
+                    raise last_error
+            raise RuntimeError(
+                "The AI analysis service is temporarily unavailable after several attempts."
+            )
     except TimeoutError:
         logger.error("AI analysis exceeded the %ss time budget", timeout_seconds)
         raise RuntimeError(

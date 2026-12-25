@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useLocale, useTranslations } from "next-intl";
-import { AlertTriangle, Check, Loader2 } from "lucide-react";
+import { AlertTriangle, Check, Loader2, Trash2 } from "lucide-react";
 import { ClipCover, ScoreRing } from "@/components/app/clip-cover";
 import { StatusBadge, ACTIVE_TASK_STATUSES } from "@/components/app/status-badge";
 import { VIDEO_SOURCE_LABELS, VideoSourceIcon, videoSourceKind } from "@/components/video-source-icon";
@@ -10,12 +10,13 @@ import { coverClipUrl, timeAgoLabel, type GenerationSummary } from "@/lib/genera
 import { cn } from "@/lib/utils";
 import { SCORED, taskWorkflow } from "@/lib/workflows";
 
-export function GenerationCard({ generation, selected, onToggle, selectionDisabled, showStatus, className }: {
+export function GenerationCard({ generation, selected, onToggle, onDelete, selectionDisabled, showStatus, className }: {
   generation: GenerationSummary;
   /** Always show the status badge (management views); otherwise only non-completed states. */
   showStatus?: boolean;
   selected?: boolean;
   onToggle?: () => void;
+  onDelete?: () => void;
   selectionDisabled?: boolean;
   className?: string;
 }) {
@@ -72,6 +73,23 @@ export function GenerationCard({ generation, selected, onToggle, selectionDisabl
           </div>
         </div>
       </Link>
+      {onDelete && !selectable && (
+        <button
+          type="button"
+          aria-label={`Delete ${generation.source_title}`}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onDelete();
+          }}
+          className={cn(
+            "absolute left-2 top-2 z-10 flex size-8 items-center justify-center rounded-full bg-black/60 text-white/90 backdrop-blur transition-opacity hover:bg-destructive hover:text-white",
+            "opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100",
+          )}
+        >
+          <Trash2 className="size-4" />
+        </button>
+      )}
       {selectable && (
         <button
           type="button"

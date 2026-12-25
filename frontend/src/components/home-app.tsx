@@ -2,6 +2,7 @@
 
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
+import { toast } from "sonner";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 import {
@@ -1495,7 +1496,22 @@ export default function HomeApp() {
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 lg:grid-cols-4">
-              {recent.map((generation) => <GenerationCard key={generation.id} generation={generation} />)}
+              {recent.map((generation) => (
+                <GenerationCard
+                  key={generation.id}
+                  generation={generation}
+                  onDelete={async () => {
+                    try {
+                      const res = await fetch(`/api/tasks/${generation.id}`, { method: "DELETE" });
+                      if (!res.ok) throw new Error("Failed to delete generation");
+                      setRecent((prev) => (prev ? prev.filter((item) => item.id !== generation.id) : prev));
+                      toast.success("Deleted");
+                    } catch (err) {
+                      toast.error(err instanceof Error ? err.message : "Failed to delete");
+                    }
+                  }}
+                />
+              ))}
             </div>
           )}
         </section>

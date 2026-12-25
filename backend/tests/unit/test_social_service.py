@@ -1775,3 +1775,51 @@ async def test_publish_post_ignores_notification_email_failure(service, provider
 
     assert published["status"] == "published"
     assert service.repo.posts[post["id"]]["publish_notification_sent_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_publish_media_tries_imagekit_first(service, provider, monkeypatch, tmp_path):
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"video")
+    provider.needs_local_file = False
+    service.config.imagekit_private_key = "ik-key"
+    service.config.social_public_media_base_url = "https://example.trycloudflare.com"
+
+    monkeypatch.setattr(
+        social_module,
+        "_upload_to_imagekit",
+        lambda path, key: ("https://ik.imagekit.io/demo/clip.mp4", "ik-file-1"),
+    )
+
+    cleanup_ids = []
+    ref, url = await service._resolve_publish_media(
+        {"id": "post-1", "clip_id": "clip-1", "source_file_path": str(clip), "media_token": "tok-1"},
+        provider,
+        cleanup_imagekit_ids=cleanup_ids,
+    )
+    assert ref == str(clip)
+    assert url == "https://ik.imagekit.io/demo/clip.mp4"
+    assert cleanup_ids == ["ik-file-1"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_publish_media_falls_back_to_cloudflare_on_imagekit_failure(
+    service, provider, monkeypatch, tmp_path
+):
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"video")
+    provider.needs_local_file = False
+    service.config.imagekit_private_key = "ik-key"
+    service.config.social_public_media_base_url = "https://example.trycloudflare.com"
+
+    def fail_upload(path, key):
+        raise social_module.SocialProviderError("ImageKit rejected (403)")
+
+    monkeypatch.setattr(social_module, "_upload_to_imagekit", fail_upload)
+
+    ref, url = await service._resolve_publish_media(
+        {"id": "post-1", "clip_id": "clip-1", "source_file_path": str(clip), "media_token": "tok-1"},
+        provider,
+    )
+    assert ref == str(clip)
+    assert url == "https://example.trycloudflare.com/api/social/media/tok-1"

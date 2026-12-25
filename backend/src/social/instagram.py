@@ -203,34 +203,69 @@ class InstagramProvider(SocialProvider):
 
     # -- publishing -----------------------------------------------------
     def publish(self, access_token: str, request: PublishRequest) -> PublishResult:
-        if not request.public_media_url:
+        caption = build_caption(request.caption or request.title, request.hashtags, CAPTION_MAX_LENGTH)
+
+        is_meta_graph = access_token.startswith("EAA")
+        local_file = (
+            request.file_path
+            if request.file_path and os.path.isfile(request.file_path)
+            else None
+        )
+        # Prefer video_url when a public URL is available (rupload has a ~40s
+        # synchronous processing limit for longer Reels); use resumable upload
+        # as a fallback when no public URL is configured.
+        use_resumable = bool(is_meta_graph and local_file and not request.public_media_url)
+        if not use_resumable and not request.public_media_url:
             raise SocialProviderError(
                 "Instagram needs a publicly reachable video URL. Set NEXT_PUBLIC_APP_URL "
                 "(or SOCIAL_PUBLIC_MEDIA_BASE_URL) to a URL Instagram can fetch."
             )
-        caption = build_caption(request.caption or request.title, request.hashtags, CAPTION_MAX_LENGTH)
 
-        is_meta_graph = access_token.startswith("EAA")
         graph_base = f"https://graph.facebook.com/{API_VERSION}" if is_meta_graph else GRAPH_API
         ig_user_id = (request.account_metadata or {}).get("ig_user_id") or "me"
         target_path = f"{ig_user_id}/media" if is_meta_graph else "me/media"
         publish_path = f"{ig_user_id}/media_publish" if is_meta_graph else "me/media_publish"
 
+        create_data: Dict[str, Any] = {
+            "media_type": "REELS",
+            "caption": caption,
+            "share_to_feed": "true",
+        }
+        if use_resumable:
+            create_data["upload_type"] = "resumable"
+        else:
+            create_data["video_url"] = request.public_media_url
+
         create_response = self.http.post(
             f"{graph_base}/{target_path}",
-            data={
-                "media_type": "REELS",
-                "video_url": request.public_media_url,
-                "caption": caption,
-                "share_to_feed": "true",
-            },
+            data=create_data,
             headers=self._auth_headers(access_token),
             timeout=DEFAULT_HTTP_TIMEOUT,
         )
         self._raise_for_status(create_response, "create the Instagram media container")
-        container_id = create_response.json().get("id")
+        create_payload = create_response.json()
+        container_id = create_payload.get("id")
         if not container_id:
             raise SocialProviderError("Instagram did not return a media container id")
+
+        if use_resumable and local_file:
+            upload_uri = (
+                create_payload.get("uri")
+                or f"https://rupload.facebook.com/ig-api-upload/{API_VERSION}/{container_id}"
+            )
+            file_size = os.path.getsize(local_file)
+            with open(local_file, "rb") as fh:
+                upload_response = self.http.post(
+                    upload_uri,
+                    data=fh,
+                    headers={
+                        "Authorization": f"OAuth {access_token}",
+                        "offset": "0",
+                        "file_size": str(file_size),
+                    },
+                    timeout=max(DEFAULT_HTTP_TIMEOUT, 300),
+                )
+            self._raise_for_status(upload_response, "upload the Instagram reel")
 
         self._wait_for_container(access_token, container_id, graph_base=graph_base)
 

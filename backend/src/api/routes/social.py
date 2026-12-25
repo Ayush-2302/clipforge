@@ -28,6 +28,7 @@ from ...utils.async_helpers import run_in_thread
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/social", tags=["social"])
+api_media_router = APIRouter(prefix="/api/social", tags=["social"])
 
 
 def _service(request: Request, db: AsyncSession) -> SocialService:
@@ -351,6 +352,7 @@ async def delete_post(post_id: str, request: Request, db: AsyncSession = Depends
 # Public media (Instagram fetches the video from a URL)
 # ----------------------------------------------------------------------
 @router.get("/media/{media_token}")
+@api_media_router.get("/media/{media_token}")
 async def get_public_media(
     media_token: str, request: Request, db: AsyncSession = Depends(get_db, scope="function")
 ):
